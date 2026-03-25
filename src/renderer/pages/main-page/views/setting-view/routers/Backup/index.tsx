@@ -3,6 +3,7 @@ import MusicSheet from "@/renderer/core/music-sheet";
 import { toast } from "react-toastify";
 import RadioGroupSettingItem from "../../components/RadioGroupSettingItem";
 import InputSettingItem from "../../components/InputSettingItem";
+import CheckBoxSettingItem from "../../components/CheckBoxSettingItem";
 import { AuthType, createClient } from "webdav";
 import BackupResume from "@/renderer/core/backup-resume";
 import { useTranslation } from "react-i18next";
@@ -191,6 +192,10 @@ export default function Backup() {
             <div className={"label-container setting-row"}>
                 {t("settings.backup.backup_by_webdav")}
             </div>
+            <CheckBoxSettingItem
+                label={t("settings.backup.webdav_backup_auto_sync")}
+                keyPath="backup.webdav.autoSync"
+            ></CheckBoxSettingItem>
             <div className="webdav-backup-container">
                 <InputSettingItem
                     width="100%"

@@ -334,6 +334,9 @@
       "webdav_server_url": "URL",
       "username": "账号",
       "password": "密码",
+      "webdav_backup_auto_sync": "自动同步备份",
+      "webdav_backup_auto_sync_success": "自动同步成功",
+      "webdav_backup_auto_sync_fail": "自动同步失败：{{reason}}",
       "webdav_data_not_complete": "URL、账号、密码不可为空",
       "webdav_backup_file_not_exist": "备份文件不存在"
     },

@@ -17,6 +17,7 @@ import throttle from "lodash.throttle";
 import { IAppState } from "@shared/message-bus/type";
 import MusicDetail from "@renderer/components/MusicDetail";
 import shortCut from "@shared/short-cut/renderer";
+import BackupResume from "@/renderer/core/backup-resume";
 
 
 setAutoFreeze(false);
@@ -30,6 +31,15 @@ export default async function () {
         MusicSheet.frontend.setupMusicSheets(),
         trackPlayer.setup(),
     ]);
+
+    MusicSheet.frontend.onSheetChange(() => {
+        BackupResume.autoSyncBackup(true);
+    });
+
+    setInterval(() => {
+        BackupResume.autoSyncBackup(false);
+    }, 5000);
+
     await setupI18n();
     shortCut.setup();
     dropHandler();

@@ -13,6 +13,19 @@ export const useAllStarredSheets = starredSheetsStore.useValue;
 
 export const getAllSheets = musicSheetsStore.getValue;
 
+/** 监听歌单变化 */
+const sheetChangeCallbacks = new Set<() => void>();
+export function onSheetChange(cb: () => void) {
+    sheetChangeCallbacks.add(cb);
+    return () => {
+        sheetChangeCallbacks.delete(cb);
+    };
+}
+
+function triggerSheetChange() {
+    sheetChangeCallbacks.forEach((cb) => cb?.());
+}
+
 /** 更新默认歌单变化 */
 const refreshFavCbs = new Set<() => void>();
 function refreshFavoriteState() {
@@ -40,8 +53,9 @@ export async function addSheet(sheetName: string) {
     try {
         const newSheetDetail = await backend.addSheet(sheetName);
         musicSheetsStore.setValue(backend.getAllSheets());
+        triggerSheetChange();
         return newSheetDetail;
-    } catch {}
+    } catch { }
 }
 
 /**
@@ -57,7 +71,8 @@ export async function updateSheet(
     try {
         await backend.updateSheet(sheetId, newData);
         musicSheetsStore.setValue(backend.getAllSheets());
-    } catch {}
+        triggerSheetChange();
+    } catch { }
 }
 
 /**
@@ -81,7 +96,8 @@ export async function updateSheetMusicOrder(
             musicList: musicList.map(toMediaBase) as any,
         });
         musicSheetsStore.setValue(backend.getAllSheets());
-    } catch {}
+        triggerSheetChange();
+    } catch { }
 }
 
 /**
@@ -93,7 +109,8 @@ export async function removeSheet(sheetId: string) {
     try {
         await backend.removeSheet(sheetId);
         musicSheetsStore.setValue(backend.getAllSheets());
-    } catch {}
+        triggerSheetChange();
+    } catch { }
 }
 
 /**
@@ -106,7 +123,8 @@ export async function clearSheet(sheetId: string) {
         await backend.clearSheet(sheetId);
         musicSheetsStore.setValue(backend.getAllSheets());
         refetchSheetDetail(sheetId);
-    } catch {}
+        triggerSheetChange();
+    } catch { }
 }
 
 /**
@@ -153,10 +171,11 @@ export async function addMusicToSheet(
 
     musicSheetsStore.setValue(backend.getAllSheets());
     if (sheetId === defaultSheet.id) {
-    // 更新默认列表的状态
+        // 更新默认列表的状态
         refreshFavoriteState();
     }
     refetchSheetDetail(sheetId);
+    triggerSheetChange();
 }
 
 /** 添加到默认歌单 */
@@ -182,10 +201,11 @@ export async function removeMusicFromSheet(
 
     musicSheetsStore.setValue(backend.getAllSheets());
     if (sheetId === defaultSheet.id) {
-    // 更新默认列表的状态
+        // 更新默认列表的状态
         refreshFavoriteState();
     }
     refetchSheetDetail(sheetId);
+    triggerSheetChange();
 }
 
 /** 从默认歌单中移除 */
@@ -234,7 +254,7 @@ function updateSheetDetail(newSheet: IMusic.IMusicSheetItem) {
 async function refetchSheetDetail(sheetId: string) {
     let sheetDetail = await backend.getSheetItemDetail(sheetId);
     if (!sheetDetail) {
-    // 可能已经被删除了
+        // 可能已经被删除了
         sheetDetail = {
             id: sheetId,
             title: "已删除歌单",

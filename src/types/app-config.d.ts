@@ -89,6 +89,10 @@ interface _IAppConfig {
     "backup.webdav.username": string;
     /** 密码 */
     "backup.webdav.password": string;
+    /** 自动同步备份 */
+    "backup.webdav.autoSync": boolean;
+    /** 上次同步时间戳 */
+    "backup.webdav.lastSyncTimestamp": number;
 
     /** 本地音乐配置 */
     "localMusic.watchDir": string[];
