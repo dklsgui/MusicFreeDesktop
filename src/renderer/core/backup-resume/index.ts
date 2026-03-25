@@ -12,41 +12,83 @@ import { i18n } from "@/shared/i18n/renderer";
 async function resume(data: string | Record<string, any>, overwrite?: boolean) {
     const dataObj = typeof data === "string" ? JSON.parse(data) : data;
 
-    const currentSheets = MusicSheet.frontend.getAllSheets();
-    const allSheets: IMusic.IMusicSheetItem[] = dataObj.musicSheets;
+    // 获取所有本地歌单（包括已经被软删除的墓碑歌单），才能正确进行时间戳比对
+    // 注意：需要直接从数据库或未过滤的方法获取。但由于目前前端 API 过滤了，我们通过导出接口获取完整的包含墓碑的数据
+    const localAllSheets = await MusicSheet.frontend.exportAllSheetDetails();
+    const remoteAllSheets: IMusic.IMusicSheetItem[] = dataObj.musicSheets;
 
-    for (const sheet of allSheets) {
+    for (const remoteSheet of remoteAllSheets) {
         // 特殊处理默认歌单
-        if (sheet.id === MusicSheet.defaultSheet.id) {
+        if (remoteSheet.id === MusicSheet.defaultSheet.id) {
             if (overwrite) {
                 await MusicSheet.frontend.clearSheet(MusicSheet.defaultSheet.id);
             }
-            await MusicSheet.frontend.addMusicToFavorite(sheet.musicList);
+            await MusicSheet.frontend.addMusicToFavorite(remoteSheet.musicList);
             continue;
         }
 
-        // 查找本地是否存在同名歌单
-        const existingSheet = currentSheets.find(s => s.title === sheet.title && s.id !== MusicSheet.defaultSheet.id);
+        // 查找本地是否存在同名歌单（旧版兼容：为了保证多端合并的一致性，优先根据 title 匹配）
+        // 如果存在同名的，则认为它们是同一个歌单
+        const localSheet = localAllSheets.find(s => s.title === remoteSheet.title && s.id !== MusicSheet.defaultSheet.id);
+        const remoteTime = remoteSheet._updatedAt ?? 0;
+        const localTime = localSheet ? (localSheet._updatedAt ?? 0) : 0;
 
-        if (existingSheet) {
-            if (overwrite) {
-                // 覆写模式：清空现有歌单，再添加
-                await MusicSheet.frontend.clearSheet(existingSheet.id);
+        if (localSheet) {
+            // LWW (Last Write Wins) 策略：云端更新时间 > 本地更新时间，或者处于覆写模式
+            if (remoteTime > localTime || overwrite) {
+                if (remoteSheet._isDeleted) {
+                    // 云端已删除，本地也执行删除
+                    if (!localSheet._isDeleted) {
+                        await MusicSheet.frontend.removeSheet(localSheet.id);
+                    }
+                } else {
+                    // 云端未删除，更新本地内容
+                    if (localSheet._isDeleted) {
+                        // 如果本地已经软删除，但云端被重新激活或更新，需要恢复（修改 isDeleted 状态）
+                        // 由于目前 frontend API 没有直接提供 un-delete，我们可以直接 updateSheet
+                        await MusicSheet.frontend.updateSheet(localSheet.id, {
+                            _isDeleted: false,
+                            title: remoteSheet.title,
+                            artwork: remoteSheet.artwork,
+                            _updatedAt: remoteTime,
+                        });
+                    } else {
+                        await MusicSheet.frontend.updateSheet(localSheet.id, {
+                            title: remoteSheet.title,
+                            artwork: remoteSheet.artwork,
+                            _updatedAt: remoteTime,
+                        });
+                    }
+
+                    // 替换歌曲列表
+                    await MusicSheet.frontend.clearSheet(localSheet.id);
+                    await MusicSheet.frontend.addMusicToSheet(remoteSheet.musicList, localSheet.id);
+
+                    // 再次强制同步时间戳（因为 addMusicToSheet 可能会覆盖 _updatedAt）
+                    await MusicSheet.frontend.updateSheet(localSheet.id, {
+                        _updatedAt: remoteTime,
+                    });
+                }
             }
-            // 追加模式或覆写模式：将云端歌曲加入已存在的同名歌单
-            await MusicSheet.frontend.addMusicToSheet(sheet.musicList, existingSheet.id);
         } else {
-            // 本地不存在同名歌单：新建歌单并添加歌曲
-            const newSheet = await MusicSheet.frontend.addSheet(sheet.title);
-            await MusicSheet.frontend.addMusicToSheet(sheet.musicList, newSheet.id);
+            // 本地不存在该歌单
+            if (!remoteSheet._isDeleted) {
+                // 新建歌单并添加歌曲
+                const newSheet = await MusicSheet.frontend.addSheet(remoteSheet.title);
+                // 强制同步时间戳
+                await MusicSheet.frontend.updateSheet(newSheet.id, {
+                    _updatedAt: remoteTime,
+                });
+                await MusicSheet.frontend.addMusicToSheet(remoteSheet.musicList, newSheet.id);
+            }
         }
     }
 
-    // 覆写模式下，删除本地存在但云端不存在的额外歌单
+    // 覆写模式下，删除本地存在但云端不存在的额外活跃歌单
     if (overwrite) {
-        const cloudSheetTitles = new Set(allSheets.map(s => s.title));
-        for (const sheet of currentSheets) {
-            if (sheet.id !== MusicSheet.defaultSheet.id && !cloudSheetTitles.has(sheet.title)) {
+        const cloudSheetTitles = new Set(remoteAllSheets.map(s => s.title));
+        for (const sheet of localAllSheets) {
+            if (sheet.id !== MusicSheet.defaultSheet.id && !sheet._isDeleted && !cloudSheetTitles.has(sheet.title)) {
                 await MusicSheet.frontend.removeSheet(sheet.id);
             }
         }

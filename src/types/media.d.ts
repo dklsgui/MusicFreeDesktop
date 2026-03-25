@@ -20,6 +20,10 @@ declare namespace IMedia {
   interface IMediaBase extends IUnique {
     /** 媒体来源平台，如本地等 */
     platform: string;
+    /** 同步标记：是否已删除 */
+    _isDeleted?: boolean;
+    /** 同步标记：最后更新时间戳 */
+    _updatedAt?: number;
     [k: string | number | symbol]: any;
   }
 }

@@ -27,7 +27,7 @@ let starredMusicSheets: IMedia.IMediaBase[] = [];
  * @returns
  */
 export function getAllSheets() {
-    return musicSheets;
+    return musicSheets.filter(s => !s._isDeleted);
 }
 
 export function getAllStarredSheets() {
@@ -35,7 +35,6 @@ export function getAllStarredSheets() {
 }
 
 /**
- *
  * 查询所有歌单信息（无详情）
  *
  * @returns 全部歌单信息
@@ -44,18 +43,33 @@ export async function queryAllSheets() {
     try {
         // 读取全部歌单
         const allSheets = await musicSheetDB.sheets.toArray();
+        let needsMigration = false;
+
+        // 兼容性与迁移：补全 _isDeleted 和 _updatedAt
+        allSheets.forEach(sheet => {
+            if (sheet._isDeleted === undefined || sheet._updatedAt === undefined) {
+                needsMigration = true;
+                sheet._isDeleted = false;
+                sheet._updatedAt = sheet.createAt || 0;
+            }
+        });
+
+        if (needsMigration && allSheets.length > 0) {
+            await musicSheetDB.sheets.bulkPut(allSheets);
+        }
 
         const defaultSheetIndex = allSheets.findIndex(item => item.id === defaultSheet.id);
 
         if (allSheets.length === 0 || defaultSheetIndex === -1) {
+            const initialDefaultSheet = { ...defaultSheet, _isDeleted: false, _updatedAt: Date.now() };
             await musicSheetDB.transaction(
                 "readwrite",
                 musicSheetDB.sheets,
                 async () => {
-                    musicSheetDB.sheets.put(defaultSheet);
+                    musicSheetDB.sheets.put(initialDefaultSheet);
                 },
             );
-            musicSheets = [defaultSheet, ...allSheets];
+            musicSheets = [initialDefaultSheet, ...allSheets];
         } else {
             const dbDefaultSheet = allSheets.find(
                 (item) => item.id === defaultSheet.id,
@@ -71,11 +85,11 @@ export async function queryAllSheets() {
             }
         }
 
-        // 收藏歌单
-        return musicSheets;
+        // 过滤掉已删除的歌单返回给前端
+        return musicSheets.filter(s => !s._isDeleted);
     } catch (e) {
         console.log(e);
-        return musicSheets;
+        return musicSheets.filter(s => !s._isDeleted);
     }
 }
 
@@ -107,6 +121,8 @@ export async function addSheet(sheetName: string) {
         platform: localPluginName,
         musicList: [],
         $$sortIndex: musicSheets[musicSheets.length - 1].$$sortIndex + 1,
+        _isDeleted: false,
+        _updatedAt: Date.now(),
     };
     try {
         await musicSheetDB.transaction(
@@ -137,22 +153,29 @@ export async function updateSheet(
         if (!newData) {
             return;
         }
+
+        // 自动注入更新时间戳（如果外部没有明确传入 _updatedAt，例如恢复同步时会传入）
+        const updatedData = {
+            ...newData,
+            _updatedAt: newData._updatedAt ?? Date.now(),
+        };
+
         await musicSheetDB.transaction(
             "readwrite",
             musicSheetDB.sheets,
             async () => {
-                musicSheetDB.sheets.update(sheetId, newData);
+                musicSheetDB.sheets.update(sheetId, updatedData);
             },
         );
 
         musicSheets = produce(musicSheets, (draft) => {
             const currentIndex = draft.findIndex((_) => _.id === sheetId);
             if (currentIndex === -1) {
-                draft.push(newData as IMusic.IDBMusicSheetItem);
+                draft.push(updatedData as IMusic.IDBMusicSheetItem);
             } else {
                 draft[currentIndex] = {
                     ...draft[currentIndex],
-                    ...newData,
+                    ...updatedData,
                 };
             }
         });
@@ -184,11 +207,23 @@ export async function removeSheet(sheetId: string) {
                     targetSheet.musicList ?? ([] as any),
                     sheetId,
                 );
-                musicSheetDB.sheets.delete(sheetId);
+
+                const timeStamp = Date.now();
+                await musicSheetDB.sheets.update(sheetId, {
+                    _isDeleted: true,
+                    _updatedAt: timeStamp,
+                });
+
+                musicSheets = produce(musicSheets, (draft) => {
+                    const idx = draft.findIndex((it) => it.id === sheetId);
+                    if (idx !== -1) {
+                        draft[idx]._isDeleted = true;
+                        draft[idx]._updatedAt = timeStamp;
+                    }
+                });
             },
         );
-        musicSheets = musicSheets.filter((it) => it.id !== sheetId);
-        return musicSheets;
+        return musicSheets.filter((it) => !it._isDeleted);
     } catch (e) {
         console.log(e);
     }
@@ -211,10 +246,16 @@ export async function clearSheet(sheetId: string) {
                     targetSheet.musicList ?? ([] as any),
                     sheetId,
                 );
+                const timeStamp = Date.now();
                 targetSheet.musicList = [];
+                targetSheet._updatedAt = timeStamp;
+                await musicSheetDB.sheets.update(sheetId, {
+                    musicList: [],
+                    _updatedAt: timeStamp,
+                });
             },
         );
-        return [...musicSheets];
+        return [...musicSheets].filter(s => !s._isDeleted);
     } catch (e) {
         console.log(e);
     }
@@ -314,8 +355,10 @@ export async function addMusicToSheet(
                                 [timeStampSymbol]: timeStamp,
                             })),
                         ];
+                        obj._updatedAt = timeStamp;
                         targetSheet.artwork = obj.artwork;
                         targetSheet.musicList = obj.musicList;
+                        targetSheet._updatedAt = timeStamp;
                         musicSheets = [...musicSheets];
                     });
             },
@@ -408,11 +451,14 @@ export async function removeMusicFromSheet(
                     .where("id")
                     .equals(sheetId)
                     .modify((obj) => {
+                        const timeStamp = Date.now();
                         obj.artwork = newArtwork;
                         obj.musicList = restMusic;
+                        obj._updatedAt = timeStamp;
                         // 修改 MusicSheets
                         targetSheet.artwork = newArtwork;
                         targetSheet.musicList = obj.musicList;
+                        targetSheet._updatedAt = timeStamp;
                         musicSheets = [...musicSheets];
                     });
             },
