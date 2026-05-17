@@ -93,7 +93,12 @@ export async function updateSheetMusicOrder(
             musicList,
         });
         await backend.updateSheet(sheetId, {
-            musicList: musicList.map(toMediaBase) as any,
+            musicList: musicList.map(m => ({
+                ...toMediaBase(m),
+                _isDeleted: m._isDeleted,
+                _updatedAt: m._updatedAt,
+                _synced: m._synced,
+            })) as any,
         });
         musicSheetsStore.setValue(backend.getAllSheets());
         triggerSheetChange();
@@ -388,4 +393,22 @@ export function useMusicSheet(sheetId: string) {
 
 export async function exportAllSheetDetails() {
     return await backend.exportAllSheetDetails();
+}
+
+/** 物理删除歌单（仅供同步 GC 使用） */
+export async function physicalRemoveSheet(sheetId: string) {
+    await backend.physicalRemoveSheet(sheetId);
+    musicSheetsStore.setValue(backend.getAllSheets());
+}
+
+/** 物理替换歌单内所有歌曲（仅供同步 LWW/GC 使用） */
+export async function physicalUpdateSheetMusicList(sheetId: string, musicList: any[]) {
+    await backend.physicalUpdateSheetMusicList(sheetId, musicList);
+    musicSheetsStore.setValue(backend.getAllSheets());
+}
+
+/** 将所有存活数据的 _synced 标记为 true */
+export async function markAllSynced() {
+    await backend.markAllSynced();
+    musicSheetsStore.setValue(backend.getAllSheets());
 }

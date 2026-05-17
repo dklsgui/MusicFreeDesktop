@@ -24,6 +24,8 @@ declare namespace IMedia {
     _isDeleted?: boolean;
     /** 同步标记：最后更新时间戳 */
     _updatedAt?: number;
+    /** 同步标记：是否已同步过 */
+    _synced?: boolean;
     [k: string | number | symbol]: any;
   }
 }

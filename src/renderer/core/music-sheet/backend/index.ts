@@ -45,12 +45,20 @@ export async function queryAllSheets() {
         const allSheets = await musicSheetDB.sheets.toArray();
         let needsMigration = false;
 
-        // 兼容性与迁移：补全 _isDeleted 和 _updatedAt
+        // 兼容性与迁移：补全 _isDeleted 和 _updatedAt 和 _synced
         allSheets.forEach(sheet => {
-            if (sheet._isDeleted === undefined || sheet._updatedAt === undefined) {
+            if (sheet._isDeleted === undefined || sheet._updatedAt === undefined || sheet._synced === undefined) {
                 needsMigration = true;
-                sheet._isDeleted = false;
-                sheet._updatedAt = sheet.createAt || 0;
+                sheet._isDeleted = sheet._isDeleted ?? false;
+                sheet._updatedAt = sheet._updatedAt ?? (sheet.createAt || 0);
+                sheet._synced = true;
+                if (sheet.musicList) {
+                    sheet.musicList.forEach(m => {
+                        m._isDeleted = m._isDeleted ?? false;
+                        m._updatedAt = m._updatedAt ?? sheet._updatedAt;
+                        m._synced = true;
+                    });
+                }
             }
         });
 
@@ -61,7 +69,7 @@ export async function queryAllSheets() {
         const defaultSheetIndex = allSheets.findIndex(item => item.id === defaultSheet.id);
 
         if (allSheets.length === 0 || defaultSheetIndex === -1) {
-            const initialDefaultSheet = { ...defaultSheet, _isDeleted: false, _updatedAt: Date.now() };
+            const initialDefaultSheet = { ...defaultSheet, _isDeleted: false, _updatedAt: Date.now(), _synced: false };
             await musicSheetDB.transaction(
                 "readwrite",
                 musicSheetDB.sheets,
@@ -113,6 +121,7 @@ export async function queryAllStarredSheets() {
  * @returns 新建的歌单信息
  */
 export async function addSheet(sheetName: string) {
+    // 严格按 ID 合并的模式下，直接生成新 ID，无需寻找同名墓碑复活
     const id = nanoid();
     const newSheet: IMusic.IMusicSheetItem = {
         id,
@@ -123,6 +132,7 @@ export async function addSheet(sheetName: string) {
         $$sortIndex: musicSheets[musicSheets.length - 1].$$sortIndex + 1,
         _isDeleted: false,
         _updatedAt: Date.now(),
+        _synced: false,
     };
     try {
         await musicSheetDB.transaction(
@@ -158,6 +168,7 @@ export async function updateSheet(
         const updatedData = {
             ...newData,
             _updatedAt: newData._updatedAt ?? Date.now(),
+            _synced: false,
         };
 
         await musicSheetDB.transaction(
@@ -212,6 +223,7 @@ export async function removeSheet(sheetId: string) {
                 await musicSheetDB.sheets.update(sheetId, {
                     _isDeleted: true,
                     _updatedAt: timeStamp,
+                    _synced: false,
                 });
 
                 musicSheets = produce(musicSheets, (draft) => {
@@ -219,6 +231,7 @@ export async function removeSheet(sheetId: string) {
                     if (idx !== -1) {
                         draft[idx]._isDeleted = true;
                         draft[idx]._updatedAt = timeStamp;
+                        draft[idx]._synced = false;
                     }
                 });
             },
@@ -247,11 +260,14 @@ export async function clearSheet(sheetId: string) {
                     sheetId,
                 );
                 const timeStamp = Date.now();
-                targetSheet.musicList = [];
+                const newMusicList = (targetSheet.musicList ?? []).map(mi => ({ ...mi, _isDeleted: true, _updatedAt: timeStamp, _synced: false }));
+                targetSheet.musicList = newMusicList;
                 targetSheet._updatedAt = timeStamp;
+                targetSheet._synced = false;
                 await musicSheetDB.sheets.update(sheetId, {
-                    musicList: [],
+                    musicList: newMusicList,
                     _updatedAt: timeStamp,
+                    _synced: false,
                 });
             },
         );
@@ -312,8 +328,21 @@ export async function addMusicToSheet(
             return;
         }
         // 筛选出不在列表中的项目
-        const targetMusicList = targetSheet.musicList;
-        // 要添加到音乐列表中的项目
+        const targetMusicList = targetSheet.musicList ?? [];
+        const timeStamp = Date.now();
+
+        // 处理已经在列表中的歌曲（可能是墓碑复活）
+        let modifiedExisting = false;
+        const newMusicList = targetMusicList.map(mi => {
+            const idx = _musicItems.findIndex(item => isSameMedia(mi, item));
+            if (idx !== -1 && mi._isDeleted) {
+                modifiedExisting = true;
+                return { ...mi, _isDeleted: false, _updatedAt: timeStamp, _synced: false };
+            }
+            return mi;
+        });
+
+        // 要添加到音乐列表中的全新项目
         const validMusicItems = _musicItems.filter(
             (item) => -1 === targetMusicList.findIndex((mi) => isSameMedia(mi, item)),
         );
@@ -338,7 +367,6 @@ export async function addMusicToSheet(
                     }
                 });
                 await musicSheetDB.musicStore.bulkPut(allMusic);
-                const timeStamp = Date.now();
                 await musicSheetDB.sheets
                     .where("id")
                     .equals(sheetId)
@@ -347,18 +375,23 @@ export async function addMusicToSheet(
                             validMusicItems[validMusicItems.length - 1]?.artwork ??
                             obj.artwork;
                         obj.musicList = [
-                            ...(obj.musicList ?? []),
+                            ...newMusicList,
                             ...validMusicItems.map((item, index) => ({
                                 platform: item.platform,
                                 id: item.id,
-                                [sortIndexSymbol]: index,
+                                [sortIndexSymbol]: newMusicList.length + index,
                                 [timeStampSymbol]: timeStamp,
+                                _isDeleted: false,
+                                _updatedAt: timeStamp,
+                                _synced: false,
                             })),
                         ];
                         obj._updatedAt = timeStamp;
+                        obj._synced = false;
                         targetSheet.artwork = obj.artwork;
                         targetSheet.musicList = obj.musicList;
                         targetSheet._updatedAt = timeStamp;
+                        targetSheet._synced = false;
                         musicSheets = [...musicSheets];
                     });
             },
@@ -390,83 +423,47 @@ export async function removeMusicFromSheet(
     if (!targetSheet) {
         return;
     }
-    // 重新组装
     const _musicItems = Array.isArray(musicItems) ? musicItems : [musicItems];
-    const targetMusicList = targetSheet.musicList ?? [];
-    const toBeRemovedMusic: IMedia.IMediaBase[] = [];
-    const restMusic: IMedia.IMediaBase[] = [];
-    for (const mi of targetMusicList) {
-        // 用map会更快吧
-        if (_musicItems.findIndex((item) => isSameMedia(mi, item)) === -1) {
-            // 剩余的音乐
-            restMusic.push(mi);
-        } else {
-            // 将要删除的音乐
-            toBeRemovedMusic.push(mi);
+    const timeStamp = Date.now();
+    let changed = false;
+
+    const newMusicList = (targetSheet.musicList ?? []).map(mi => {
+        if (_musicItems.findIndex(item => isSameMedia(mi, item)) !== -1) {
+            if (!mi._isDeleted) {
+                changed = true;
+                return { ...mi, _isDeleted: true, _updatedAt: timeStamp, _synced: false };
+            }
         }
-    }
+        return mi;
+    });
+
+    if (!changed) return;
 
     try {
-        await musicSheetDB.transaction(
-            "rw",
-            musicSheetDB.sheets,
-            musicSheetDB.musicStore,
-            async () => {
-                // 寻找引用
-                const toBeRemovedMusicDetail = await musicSheetDB.musicStore.bulkGet(
-                    toBeRemovedMusic.map((item) => [item.platform, item.id]),
-                );
-                // 如果引用计数为0，进入删除队列
-                const needDelete: any[] = [];
-                // 如果不为0，进入更新队列
-                const needUpdate: any[] = [];
-                toBeRemovedMusicDetail.forEach((musicItem) => {
-                    if (!musicItem) {
-                        return;
-                    }
-                    musicItem[musicRefSymbol]--;
-                    if (musicItem[musicRefSymbol] === 0) {
-                        needDelete.push([musicItem.platform, musicItem.id]);
-                    } else {
-                        needUpdate.push(musicItem);
-                    }
-                });
-                await musicSheetDB.musicStore.bulkDelete(needDelete);
-                await musicSheetDB.musicStore.bulkPut(needUpdate);
+        await musicSheetDB.transaction("rw", musicSheetDB.sheets, async () => {
+            const activeSongs = newMusicList.filter(m => !m._isDeleted);
+            const lastMusic = activeSongs[activeSongs.length - 1];
+            let newArtwork: string | undefined;
+            if (lastMusic) {
+                const detail = await musicSheetDB.musicStore.get([lastMusic.platform, lastMusic.id]);
+                newArtwork = detail?.artwork;
+            }
 
-                // 当前的最后一首歌
-                const lastMusic = restMusic[restMusic.length - 1];
-                // 更新当前歌单的封面
-                let newArtwork: string;
-                if (lastMusic) {
-                    newArtwork = (
-                        await musicSheetDB.musicStore.get([
-                            lastMusic.platform,
-                            lastMusic.id,
-                        ])
-                    ).artwork;
-                }
-
-                await musicSheetDB.sheets
-                    .where("id")
-                    .equals(sheetId)
-                    .modify((obj) => {
-                        const timeStamp = Date.now();
-                        obj.artwork = newArtwork;
-                        obj.musicList = restMusic;
-                        obj._updatedAt = timeStamp;
-                        // 修改 MusicSheets
-                        targetSheet.artwork = newArtwork;
-                        targetSheet.musicList = obj.musicList;
-                        targetSheet._updatedAt = timeStamp;
-                        musicSheets = [...musicSheets];
-                    });
-            },
-        );
+            await musicSheetDB.sheets.update(sheetId, {
+                artwork: newArtwork,
+                musicList: newMusicList,
+                _updatedAt: timeStamp,
+                _synced: false,
+            });
+            targetSheet.artwork = newArtwork;
+            targetSheet.musicList = newMusicList;
+            targetSheet._updatedAt = timeStamp;
+            targetSheet._synced = false;
+            musicSheets = [...musicSheets];
+        });
 
         if (sheetId === defaultSheet.id) {
-            // 从默认歌单里删除
-            toBeRemovedMusic.forEach((mi) => {
+            _musicItems.forEach((mi) => {
                 favoriteMusicListIds.delete(getMediaPrimaryKey(mi));
             });
         }
@@ -486,7 +483,10 @@ export async function getSheetItemDetail(
         return null;
     }
     const tmpResult = [];
-    const musicList = targetSheet.musicList ?? [];
+    const fullMusicList = targetSheet.musicList ?? [];
+    // 过滤掉已删除的歌曲，但保留需要查询的有效歌曲列表
+    const musicList = fullMusicList.filter(m => !m._isDeleted);
+
     // 一组800个
     const groupSize = 800;
     const groupNum = Math.ceil(musicList.length / groupSize);
@@ -507,9 +507,20 @@ export async function getSheetItemDetail(
         tmpResult.push(...(sliceResult ?? []));
     }
 
+    // 将元数据合并回去
+    const finalMusicList = tmpResult.map((detail, index) => {
+        if (!detail) return null;
+        return {
+            ...detail,
+            _isDeleted: musicList[index]._isDeleted,
+            _updatedAt: musicList[index]._updatedAt,
+            _synced: musicList[index]._synced,
+        };
+    }).filter(Boolean);
+
     return {
         ...targetSheet,
-        musicList: tmpResult,
+        musicList: finalMusicList,
     } as IMusic.IMusicSheetItem;
 }
 
@@ -542,11 +553,122 @@ export async function exportAllSheetDetails() {
 
             const allSheetDetails = produce(allSheets, (draft) => {
                 draft.forEach((sheet, index) => {
-                    sheet.musicList = musicLists[index];
+                    const mergedMusicList = [];
+                    const baseList = sheet.musicList || [];
+                    const details = musicLists[index] || [];
+                    for (let i = 0; i < baseList.length; i++) {
+                        if (details[i]) {
+                            mergedMusicList.push({
+                                ...details[i],
+                                _isDeleted: baseList[i]._isDeleted,
+                                _updatedAt: baseList[i]._updatedAt,
+                                _synced: baseList[i]._synced,
+                            });
+                        } else {
+                            mergedMusicList.push({
+                                ...baseList[i],
+                            });
+                        }
+                    }
+                    sheet.musicList = mergedMusicList;
                 });
             });
 
             return allSheetDetails;
         },
     );
+}
+
+/**
+ * 物理删除歌单（用于彻底清理墓碑数据）
+ */
+export async function physicalRemoveSheet(sheetId: string) {
+    try {
+        if (sheetId === defaultSheet.id) return;
+        const targetSheet = musicSheets.find(item => item.id === sheetId);
+        if (!targetSheet) return;
+
+        const allSongs = targetSheet.musicList || [];
+        await musicSheetDB.transaction("rw", musicSheetDB.sheets, musicSheetDB.musicStore, async () => {
+            const details = await musicSheetDB.musicStore.bulkGet(allSongs.map(s => [s.platform, s.id]));
+            const needDelete: [string, string][] = [];
+            const needUpdate: any[] = [];
+            details.forEach(item => {
+                if (!item) return;
+                item[musicRefSymbol]--;
+                if (item[musicRefSymbol] <= 0) needDelete.push([item.platform, item.id]);
+                else needUpdate.push(item);
+            });
+            await musicSheetDB.musicStore.bulkDelete(needDelete);
+            await musicSheetDB.musicStore.bulkPut(needUpdate);
+            await musicSheetDB.sheets.delete(sheetId);
+        });
+        musicSheets = musicSheets.filter(it => it.id !== sheetId);
+    } catch (e) {
+        console.log(e);
+    }
+}
+
+/**
+ * 物理替换歌单的歌曲列表（用于 LWW 合并或 GC 清理歌曲墓碑）
+ */
+export async function physicalUpdateSheetMusicList(sheetId: string, newMusicList: any[]) {
+    const targetSheet = musicSheets.find(item => item.id === sheetId);
+    if (!targetSheet) return;
+
+    const oldMusicList = targetSheet.musicList || [];
+    const removedSongs = oldMusicList.filter(oldS => !newMusicList.some(newS => isSameMedia(oldS, newS)));
+    const addedSongs = newMusicList.filter(newS => !oldMusicList.some(oldS => isSameMedia(oldS, newS)));
+
+    await musicSheetDB.transaction("rw", musicSheetDB.sheets, musicSheetDB.musicStore, async () => {
+        // 处理移除的歌曲引用
+        const remDetails = await musicSheetDB.musicStore.bulkGet(removedSongs.map(s => [s.platform, s.id]));
+        const needDelete: [string, string][] = [];
+        const needUpdate: any[] = [];
+        remDetails.forEach(item => {
+            if (!item) return;
+            item[musicRefSymbol]--;
+            if (item[musicRefSymbol] <= 0) needDelete.push([item.platform, item.id]);
+            else needUpdate.push(item);
+        });
+        await musicSheetDB.musicStore.bulkDelete(needDelete);
+        await musicSheetDB.musicStore.bulkPut(needUpdate);
+
+        // 处理新增的歌曲引用
+        const addDetails = await musicSheetDB.musicStore.bulkGet(addedSongs.map(s => [s.platform, s.id]));
+        const needAdd: any[] = [];
+        addDetails.forEach((item, idx) => {
+            if (item) {
+                item[musicRefSymbol]++;
+                needAdd.push(item);
+            } else {
+                needAdd.push({ ...addedSongs[idx], [musicRefSymbol]: 1 });
+            }
+        });
+        await musicSheetDB.musicStore.bulkPut(needAdd);
+
+        await musicSheetDB.sheets.update(sheetId, { musicList: newMusicList });
+    });
+    targetSheet.musicList = newMusicList;
+}
+
+/**
+ * 将所有存活数据的 _synced 标记为 true（推送云端成功后调用）
+ */
+export async function markAllSynced() {
+    await musicSheetDB.transaction("rw", musicSheetDB.sheets, async () => {
+        const all = await musicSheetDB.sheets.toArray();
+        const updates = all.map(s => {
+            s._synced = true;
+            if (s.musicList) {
+                s.musicList.forEach(m => m._synced = true);
+            }
+            return s;
+        });
+        await musicSheetDB.sheets.bulkPut(updates);
+    });
+    musicSheets.forEach(s => {
+        s._synced = true;
+        if (s.musicList) s.musicList.forEach(m => m._synced = true);
+    });
 }

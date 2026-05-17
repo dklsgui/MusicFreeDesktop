@@ -38,7 +38,7 @@ export default async function () {
 
     setInterval(() => {
         BackupResume.autoSyncBackup(false);
-    }, 5000);
+    }, 10000);
 
     await setupI18n();
     shortCut.setup();
